@@ -1,0 +1,580 @@
+---
+title: "BOUT"
+author: "Alex Popescu"
+date: "`r Sys.Date()`"
+output: 
+  html_document: 
+    keep_md: yes
+---
+
+```{r Packages, include = F}
+library("tidyverse")
+library("psych")
+library("car")
+library("ggplot2")
+library("ggpattern")
+library("lmerTest")
+library("robustlmm")
+library("sjPlot")
+library("effects")
+library("glmm")
+library("doBy")
+library("emmeans")
+```
+
+```{r Colorblind-friendly palette, include = F}
+# The palette with black:
+cbPalette <- c("#E69F00", "#56B4E9", "#CC79A7", "#009E73", "#F0E442", "#0072B2", "#D55E00")
+```
+
+## Preamble
+
+This script will deal with analyzing the relationship of the duration of bouts of behavior - head down, head up, and moving - with the presence of a sentinel, the presence of bait, the foraging environment, the group size and the frequency of disturbances.
+
+As random effects, I've chosen the individual ID nested within Video ID.
+
+This analysis will answer the following question:\
+Do individual vary the duration of behavioral bouts in response to their perception of risk and sentinel coverage in their foraging environment?
+
+In other words, if the proportion of time allocated to each behavior does not vary, then does the individual alter the frequency, and therefore the duration of bouts of each behavior in response to, for example, an environment with shorter lines of sight for the sentinel.
+
+To do so, I extracted the bouts of each individual using the following string in the 'advanced event filtering' tool in BORIS v.8.20.3:
+
+"No focal subject\|[Sentinel State]" & "Individual X\|[Behavior]"
+
+I then compiled a dataset and named it "BOUT"
+
+```{r Open Data}
+BOUT<-read.csv("BOUT.csv", stringsAsFactors = T)
+str(BOUT)
+```
+
+I will also remove duration values smaller than 0.01, since it is likely an artifact from coding in BORIS. Sometimes things get cut weirdly, resulting in impossibly small values.
+
+```{r Remove Small Values}
+BOUT<-BOUT[which(BOUT$DURATION>0.01),]
+```
+
+This removed 21 points, leaving me with 5070 bouts.
+
+```{r Bout Summary}
+source("./Calculate Summary Table with SE, SD, CI by grouping variables.R")
+BOUT.MEAN <- summarySE(data = BOUT
+                      , measurevar = "DURATION"
+                      , groupvars = c("GENERALIZED_ENVIRONMENT"
+                                      , "BEHAVIOR"
+                                      , "SENTINEL_PRESENCE"
+                                      )
+                      )
+BOUT.MEAN
+```
+
+This has given me the mean duration of bouts, grouped into each combination of "main" factors of interest.
+
+Onto the analysis
+
+## To transform or not
+
+That is the question.
+
+Due to the nature of the data, the best type of transformation is a log transformation.
+
+```{r Duration Histograms Individual, include = F}
+Untransformed.Dur<-hist(BOUT$DURATION, breaks = 25)
+Transformed.Dur<-hist(log(BOUT$DURATION), breaks = 25)
+```
+
+```{r Duration Histograms Combined, echo=F}
+op <- par(mfrow = c(1,2))
+plot(Untransformed.Dur, main="Untransformed", ylab="Frequency", xlab="Duration (s)")
+plot(Transformed.Dur, main="Transformed", ylab="", xlab="Log Duration (s)")
+par(op)
+```
+
+We can clearly see that the untransformed data is right-skewed, and always positive. This is perfect for log-transformations. We see in the histogram of the transformed data, the data is now roughly normally distributed.
+
+Therefore, for the statistical analyses, we will use **LOG-Transformed** durations.
+
+```{r LOG BOUT}
+BOUT$LDURATION<-log(BOUT$DURATION)
+```
+
+Here is the histogram of the log-transformed data separated by behavior.
+
+```{r BOUT Histogram, echo=F}
+BOUT.HIST<-ggplot(data = BOUT) +
+  geom_histogram(aes(fill = BEHAVIOR, x = LDURATION)
+                 , alpha = 1
+                 , bins = 25)+
+  scale_fill_manual(values=cbPalette
+                    , labels = c("Foraging", "Alert", "Moving"))+
+  xlab("Log Duration (s)")+
+  ylab("Count")
+BOUT.HIST
+```
+
+There is a gap in the distribution. That is unfortunate.
+
+## The Dot Plot
+
+Here's where things get beautiful.
+
+```{r BOUT Dot Plot}
+BOUT.DOT<-ggplot(data = BOUT.MEAN
+               , aes(x = BEHAVIOR
+                     , y = DURATION
+                     , color = BEHAVIOR
+                     , shape = SENTINEL_PRESENCE))+
+  geom_point(position = position_dodge(width = 0.9)
+             , size = 3) +
+  geom_errorbar(aes(ymin=(DURATION-se)
+                    , ymax=(DURATION+se))
+                , width = 0.2
+                , position = position_dodge(width=0.9))+
+  theme_classic() +
+  ylab("Mean Bout Duration (s)") +
+  scale_colour_manual(values = cbPalette
+                      , guide="none") +
+  scale_shape_manual(values = c(16,17)
+                     , labels = c("Sentinel Absent"
+                                  , "Sentinel Present")
+                     , name = "") +
+  scale_x_discrete(labels = c("Foraging", "Alert", "Moving"))+
+  theme(axis.title.x = element_blank()
+        , legend.position = "bottom"
+        , legend.box="vertical"
+        , legend.margin=margin()) +
+  facet_grid(~GENERALIZED_ENVIRONMENT)
+
+BOUT.DOT
+```
+
+> The error bars represent the standard error, while the symbols are the mean duration of bouts.
+
+Beautiful! It looks like the duration of bouts of alertness and foraging increase increases when sentinels are present in commercial areas. In green areas, this effect is reversed, with bouts of alertness and foraging having decreased duration in the presence of a sentinel. Meanwhile, bouts of movement seem affected by neither the environment nor the presence of a sentinel.
+
+Let's fit the models.
+
+## The Models
+
+```{r Model Labels}
+pl<-c(
+  '(Intercept)' = "Intercept"
+  , BEHAVIORHU = "Behavior"
+  , SENTINEL_PRESENCEYES = "Sentinel Presence"
+  , 'GENERALIZED_ENVIRONMENTGreen Area' = "Generalized Environment"
+  , GROUP_SIZESMALL = "Group Size"
+  , BAIT_PRESENCEYES = "Bait Presence"
+  , DISTURBANCE_FREQUENCY = "Disturbance Frequency"
+  , 'BEHAVIORHU:SENTINEL_PRESENCEYES' = "Behavior: Sentinel Presence"
+  , 'BEHAVIORHU:GENERALIZED_ENVIRONMENTGreen Area' = "Behavior: Generalized Environment"
+  , 'SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area' = "Sentinel Presence: Generalized Environment"
+  , 'BEHAVIORHU:SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area' = "Behavior: Sentinel Presence: Generalized Environment"
+)
+
+pl2<-c(
+  '(Intercept)' = "Intercept"
+  , SENTINEL_PRESENCEYES = "Sentinel Presence"
+  , 'GENERALIZED_ENVIRONMENTGreen Area' = "Generalized Environment"
+  , GROUP_SIZESMALL = "Group Size"
+  , BAIT_PRESENCEYES = "Bait Presence"
+  , DISTURBANCE_FREQUENCY = "Disturbance Frequency"
+  , 'SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area' = "Sentinel Presence: Generalized Environment"
+)
+```
+
+Let's fit a model. We are testing principally for the effects of the presence of a sentinel and the generalized environment. However, group size and the presence of bait could also affect the duration of bouts.
+
+I originally had temperature, time and data as random effects, but the model was singular. Running rePCA showed that the random effects explained the same variance.
+
+The first model fitted will be a simple model with no interactions.
+
+```{r BOUT MODEL 1}
+BOUT.MOD1<-lmer(LDURATION~BEHAVIOR+SENTINEL_PRESENCE+GENERALIZED_ENVIRONMENT+BAIT_PRESENCE+GROUP_SIZE+DISTURBANCE_FREQUENCY+(1|VIDEO_ID/ID), data = BOUT)
+
+sjPlot::tab_model(BOUT.MOD1
+                  , pred.labels = pl
+                  , rm.terms = c("BEHAVIORM"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES"
+                                 , "BEHAVIORM:GENERALIZED_ENVIRONMENTGreen Area"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area")
+                  , show.re.var = T
+                  , title = "Bout Model 1 Output"
+                  , dv.labels = " Effects of on duration of bouts of behaviors")
+```
+
+The simple model without interactions shows behavior and the generalized environment having significant effects on the duration of bouts.
+
+Now, we would expect to see bouts of different behaviors being different. It takes longer to manipulate food than it does to look out for sources of threat.\
+However, the presence of a sentinel and the environment could modify this effect. If a sentinel is present, then I would expect the duration of bouts of alertness to decrease, while a riskier environment should cause the duration of these bouts to increase.\
+As such, in the next model, I will include an interaction between behavior and the presence of a sentinel, as well as behavior and the generalized environment.
+
+The generalized environment has a significant effect, and this supports, at least in part, my predictions.
+
+However, the presence of a sentinel did not affect the duration of bouts. It may be that the effects of the presence of a sentinel is interactive with the type of environment. I will therefore include an interaction between the type of environment and the presence of a sentinel in the next model.
+
+Interestingly, the presence of bait and the group size did not have an effect. I would have expected the bait, a concentrated patch of food, to have an effect on the duration of behavior. It may be the case that the presence of bait only affects the duration of bouts of foraging. As a result, I will also include an interaction between the presence of bait and the behavior in the subsequent model.
+
+Group size provides antipredator benefits to the entire group. If there are many individuals, then either the individual risk of predation decreases (dilution effect) or there are more foragers capable of detecting threats (many-eyes).\
+As such, it is possible that, once again, the group size's effects occur on certain behaviors rather than others. I will include this interaction in the next model.
+
+Finally, the frequency of disturbances had a significant effect. I will include an interaction between this factor and generalized environment, as well as with sentinel presence, and behavior.
+
+```{r BOUT MODEL 2}
+BOUT.MOD2<-lmer(LDURATION~BEHAVIOR*SENTINEL_PRESENCE+BEHAVIOR*GENERALIZED_ENVIRONMENT+SENTINEL_PRESENCE*GENERALIZED_ENVIRONMENT+GROUP_SIZE+BAIT_PRESENCE+DISTURBANCE_FREQUENCY+(1|VIDEO_ID/ID), data = BOUT)
+
+sjPlot::tab_model(BOUT.MOD2
+                  , pred.labels = pl
+                  , rm.terms = c("BEHAVIORM"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES"
+                                 , "BEHAVIORM:GENERALIZED_ENVIRONMENTGreen Area"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area")
+                  , show.re.var = T
+                  , title = "Bout Model 2 Output"
+                  , dv.labels = " Effects of on duration of bouts of behaviors")
+```
+
+In the second model with the added interactions, the behavior, generalized environment and a number of interactions are significant. The interaction between behavior and generalized environment is significant, as well as the interaction between the presence of a sentinel and generalized environment. The interaction between behavior and group size is significant. Lastly, moving and bait presence were significant (removed Moving from output).
+
+The interaction between the behavior type and the environment are significant. This would imply that individuals change the duration of bouts of behaviors in response to different environments, with the effect differing between behaviors.\
+
+The interaction between the presence of a sentinel and the generalized environment is also significant. As before, it could be worthwhile to also look at the three-way interaction between behavior, the presence of a sentinel and the generalized environment. This could reveal different effects caused by the presence of a sentinel and the environment on different behaviors.
+
+The interaction between behavior and group size is significant. Again, this is unexpected. I will include a three way interaction between behavior, group size and the presence of a sentinel in the next model, if the interactive effects of group size and behavior are in some way affected by sentinel behavior.
+
+Lastly, the interaction between behavior "Moving" and the presence of bait is significant. This is curious, especially since the effect size appears to be positive when bait is present. My interpretation of this is moving bout duration increase when bait is present.
+
+By adding the interactions, the frequency of disturbances, whether alone or interacting with another factor, becomes insignificant, so I've removed the interactions.
+
+Let's run the final and most complex model.
+
+```{r BOUT MOD 3}
+BOUT.MOD3<-lmer(LDURATION~BEHAVIOR*SENTINEL_PRESENCE*GENERALIZED_ENVIRONMENT+BAIT_PRESENCE+GROUP_SIZE+(1|VIDEO_ID/ID), data = BOUT)
+
+sjPlot::tab_model(BOUT.MOD3
+                  , pred.labels = pl
+                  , rm.terms = c("BEHAVIORM"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES"
+                                 , "BEHAVIORM:GENERALIZED_ENVIRONMENTGreen Area"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area")
+                  , show.re.var = T
+                  , title = "Bout Model 3 Output"
+                  , dv.labels = " Effects of on duration of bouts of behaviors")
+```
+
+Ok, so there are a number of differences. The only significant effects detected are the generalized environment, the interaction between "moving" and green areas, and the interaction between "moving" and bait presence.
+
+This is weird. Let's see what the AICs are.
+
+```{r BOUT AIC}
+anova(BOUT.MOD1,BOUT.MOD2,BOUT.MOD3)
+```
+
+Nice! The second model has the lowest AIC value and is therefore preferred.
+
+In case there are any violations in the assumptions of the linear mixed model, I will run the robust linear mixed model, using model 2's formula.
+
+```{r RLMM MOD 2}
+BOUT.RMOD2<-rlmer(LDURATION~BEHAVIOR*SENTINEL_PRESENCE+BEHAVIOR*GENERALIZED_ENVIRONMENT+SENTINEL_PRESENCE*GENERALIZED_ENVIRONMENT+GROUP_SIZE+BAIT_PRESENCE+DISTURBANCE_FREQUENCY+(1|VIDEO_ID/ID), data = BOUT)
+
+sjPlot::tab_model(BOUT.RMOD2
+                  , pred.labels = pl
+                  , rm.terms = c("BEHAVIORM"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES"
+                                 , "BEHAVIORM:GENERALIZED_ENVIRONMENTGreen Area"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area")
+                  , show.re.var = T
+                  , title = "Bout Robust Model 2 Output"
+                  , dv.labels = " Effects on duration of bouts of behaviors")
+sjPlot::plot_model(BOUT.RMOD2
+                  , axis.labels = pl
+                  , rm.terms = c("BEHAVIORM"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES"
+                                 , "BEHAVIORM:GENERALIZED_ENVIRONMENTGreen Area"
+                                 ,"BEHAVIORM:SENTINEL_PRESENCEYES:GENERALIZED_ENVIRONMENTGreen Area")
+                  , show.values=T
+                  , show.p=T
+                  , value.offset = 0.4
+                  , value.size = 3.5
+                  , wrap.title = 48
+                  , show.re.var = T
+                  , title = "Bout Robust Model 2 Output"
+                  , dv.labels = " Effects on duration of bouts of behaviors")
+```
+
+Same results as MOD2, but different p-values.
+
+```{r LMM Assumptions}
+plot(BOUT.RMOD2)
+```
+
+There's a horizontal line on the Q-Q vs. random effects. In the outputs of the models, the videoID alone does not account for any variation.
+
+#### Separate behaviors
+
+I want to determine the effects of my variables within each behavior (excluding 'Moving', since it is not of use to us) to better ascertain the direction of the effects. I will reuse Model 2's formula, removing the behavior from the formula.
+
+```{r BOUT.Mod2 - Separate behavior}
+BOUT.MOD2.HD<-rlmer(LDURATION~SENTINEL_PRESENCE*GENERALIZED_ENVIRONMENT+GROUP_SIZE+BAIT_PRESENCE+DISTURBANCE_FREQUENCY+(1|VIDEO_ID/ID), data = subset(BOUT, BEHAVIOR == "HD"))
+
+BOUT.MOD2.HU<-rlmer(LDURATION~SENTINEL_PRESENCE*GENERALIZED_ENVIRONMENT+GROUP_SIZE+BAIT_PRESENCE+DISTURBANCE_FREQUENCY+(1|VIDEO_ID/ID), data = subset(BOUT, BEHAVIOR == "HU"))
+
+sjPlot::tab_model(BOUT.MOD2.HD
+                  , pred.labels = pl2
+                  , show.re.var = T
+                  , title = ""
+                  , dv.labels = " Effects on duration of bouts with head down")
+sjPlot::tab_model(BOUT.MOD2.HU
+                  , pred.labels = pl2
+                  , show.re.var = T
+                  , title = ""
+                  , dv.labels = " Effects on duration of bouts with head up")
+
+```
+
+OK! Very interesting! When I separate the behaviors (i.e. not looking at the fixed effects on all behaviors), we get different results.
+
+For head down:
+- Sentinel presence is not significant.
+- Generalized environment is significant, with increased duration of bouts with head down in green areas.
+- Group size is significant, with shorter duration in smaller groups
+- The presence of bait increased duration of bouts with head down
+- The increased disturbance frequency decreased the duration of bouts with head down
+- The interaction between sentinel presence and generalized environment decreased the duration of bouts with head down
+
+For head up:
+- All fixed effects not significant
+- The interaction between sentinel presence and generalized environment significantly decreased the duration of bouts with head up. 
+
+These results differ from those in BOUT.MOD2. This is to be expected since we are now looking at the effects on the separate behaviors.
+
+Let's plot the effect sizes:
+
+```{r Effect sizes - Separate behaviors}
+sjPlot::plot_model(BOUT.MOD2.HD
+                  , axis.labels = pl2
+                  , show.values=T
+                  , show.p=T
+                  , value.offset = 0.4
+                  , value.size = 3.5
+                  , wrap.title = 48
+                  , show.re.var = T
+                  , title = "Effects on head down bout duration")
+
+sjPlot::plot_model(BOUT.MOD2.HU
+                  , axis.labels = pl2
+                  , show.values=T
+                  , show.p=T
+                  , value.offset = 0.4
+                  , value.size = 3.5
+                  , wrap.title = 48
+                  , show.re.var = T
+                  , title = "Effects on head up bout duration")
+```
+#### Post Hoc testing
+
+```{r BOUT Post Hoc}
+BOUT.DIFF<-emmeans(BOUT.MOD2, ~BEHAVIOR+SENTINEL_PRESENCE*GENERALIZED_ENVIRONMENT, pbkrtest.limit = 5070)
+test(pairs(BOUT.DIFF, by= "BEHAVIOR"), adjust="fdr")
+```
+Very cool! These are the results of pairwise comparisons averaged over the levels of group size and bait presence (**Not disturbance frequency**).
+
+These pairwise comparisons show there are no significant differences in the bout duration of 'moving' or 'head up' between each combination of 'sentinel_presence' and 'generalized_environment'.
+
+However, there are differences in the bout duration of 'head down' behavior. There are differences caused by the presence of a sentinel in commercial areas. There are significant differences between bout duration in commercial areas without a sentinel and bout duration in green areas, in both the presence and absence of a sentinel.
+
+Let's quickly have a look at that:
+
+```{r BOUT Dot Plot2}
+BOUT.DOT2<-ggplot(data = BOUT.MEAN
+               , aes(x = GENERALIZED_ENVIRONMENT
+                     , y = DURATION
+                     , color = GENERALIZED_ENVIRONMENT
+                     , shape = SENTINEL_PRESENCE))+
+  geom_point(position = position_dodge(width = 0.9)
+             , size = 3) +
+  geom_errorbar(aes(ymin=(DURATION-se)
+                    , ymax=(DURATION+se))
+                , width = 0.2
+                , position = position_dodge(width=0.9))+
+  theme_classic() +
+  ylab("Mean Bout Duration (s)") +
+  scale_colour_manual(values = cbPalette
+                      , guide="none") +
+  scale_shape_manual(values = c(16,17)
+                     , labels = c("Sentinel Absent"
+                                  , "Sentinel Present")
+                     , name = "") +
+  scale_x_discrete(labels = c("Commercial", "Green Area"))+
+  theme(axis.title.x = element_blank()
+        , legend.position = "bottom"
+        , legend.box="vertical"
+        , legend.margin=margin()) +
+  facet_grid(~BEHAVIOR)
+
+BOUT.DOT2
+```
+
+### Model Conclusions
+
+Using model 2, here are the conclusions I draw:
+
+-   Behavior, generalized environment and group size have significant effects. The former is to be expected, while the latter two are interesting, but not very informative (alone).
+
+When separating by behavior type, we get more information about the effects of generalized environment and sentinel presence
+- Sentinel presence had no effect on the duration of bouts of head down and head up, this is unexpected!
+- Generalized environment increased the duration of bout of head down behavior, but not head up. Also unexpected but explainable. Green areas require more time spent with head down to look for and manipulate food, especially when in grass.
+- Duration of bouts of head up were not significantly affected by any fixed effects, apart from the interaction between sentinel presence and generalized environment. This decreased the duration of bouts of head up.
+- Bouts of head down behavior were also affected by the interaction of sentinel behavior and generalized environment (which decreased the duration), but also group size (smaller = shorter duration), bait presence (yes = shorter duration), and disturbance frequency (higher = shorter duration)
+
+To better visualize these results, I will plot them.
+
+### Behavior X Generalized Environment
+
+```{r BxG.ENV BOUT Dot Plot}
+BxG.ENV.DOT<-BOUT %>%
+  summarySE(measurevar = "DURATION"
+            , groupvars = c("BEHAVIOR", "GENERALIZED_ENVIRONMENT")) %>%
+    ggplot(aes(x = BEHAVIOR
+                     , y = DURATION
+                     , color = BEHAVIOR))+
+  geom_point(position = position_dodge(width=0.9)
+             , size = 3) +
+  geom_errorbar(aes(ymin=(DURATION-se)
+                    , ymax=(DURATION+se))
+                , width = 0.1
+                , position = position_dodge(width=0.9))+
+  theme_classic() +
+  ylab("Mean Bout Duration (s)") +
+  scale_colour_manual(values = cbPalette
+                      , guide="none")+
+  scale_x_discrete(labels = c("Foraging", "Alert", "Moving"))+
+  theme(axis.title.x = element_blank()
+        , legend.position = "bottom"
+        , legend.box="vertical"
+        , legend.margin=margin()) +
+  facet_grid(~GENERALIZED_ENVIRONMENT)
+
+BxG.ENV.DOT
+```
+
+Very interesting! Duration of bouts of alertness and moving remain largely the same, while the duration of foraging bout in green areas increases dramatically.\
+
+This could be explained by needing more time to locate and handle food in green areas, especially if the food is not on concrete or in a dense patch.
+
+### Sentinel Presence X Generalized Environment
+
+```{r SPxG.ENV BOUT Dot Plot}
+SPxG.ENV.DOT<-BOUT %>%
+  summarySE(measurevar = "DURATION"
+            , groupvars = c("SENTINEL_PRESENCE", "GENERALIZED_ENVIRONMENT", "BEHAVIOR")) %>%
+    ggplot(aes(x = SENTINEL_PRESENCE
+                     , y = DURATION
+                     , color = GENERALIZED_ENVIRONMENT))+
+  geom_point(position = position_dodge(width = 0.9)
+             , size = 3) +
+  geom_errorbar(aes(ymin=(DURATION-se)
+                    , ymax=(DURATION+se))
+                , width = 0.1
+                , position = position_dodge(width=0.9))+
+  theme_classic() +
+  ylab("Mean Bout Duration (s)") +
+  scale_colour_manual(values = cbPalette
+                      , labels = c("Commercial", "Green")
+                      , "Generalized Environment")+
+  xlab("Sentinel Presence") +
+  scale_x_discrete(labels = c("Absent", "Present")
+                   )+
+  theme(legend.position = "bottom"
+        , legend.box="vertical"
+        , legend.margin=margin()) +
+  facet_grid(~BEHAVIOR)
+
+SPxG.ENV.DOT
+```
+
+In the presence of a sentinel, bout durations of all behaviors remain relatively similar across environments. However, when no sentinels are present the bout duration of all behaviors increases dramatically in green areas.
+
+I will need to find a way to explain this result, especially since the duration of behaviors when no sentinel is present is much shorter in commercial areas and much longer in green areas than in the presence of a sentinel, regardless of the environment.
+
+It could be that sentinels have a stabilizing effect on the duration of bouts
+
+```{r BxGS BOUT Dot Plot}
+BxGS.DOT<-BOUT %>%
+  summarySE(measurevar = "DURATION"
+            , groupvars = c("BEHAVIOR", "GROUP_SIZE")) %>%
+    ggplot(aes(x = BEHAVIOR
+               , y = DURATION
+               , color = BEHAVIOR
+               , shape = GROUP_SIZE))+
+  geom_point(stat="identity"
+             , position = position_dodge(width = 0.9)
+             , size = 3) +
+  geom_errorbar(aes(ymin=(DURATION-se)
+                    , ymax=(DURATION+se))
+                , width = 0.1
+                , position = position_dodge(width=0.9))+
+  theme_classic() +
+  ylab("Mean Bout Duration (s)") +
+  scale_colour_manual(values = cbPalette
+                      , guide="none")+
+  scale_x_discrete(labels = c("Foraging", "Alert", "Moving"))+
+  theme(axis.title.x = element_blank()
+        , legend.position = "bottom"
+        , legend.box="vertical"
+        , legend.margin=margin())
+
+BxGS.DOT
+```
+
+Ok, we see that smaller group sizes lead to shorter bout durations.
+
+### Behavior x Bait Presence
+
+```{r BxBP BOUT}
+BxBP.DOT<-BOUT %>%
+  summarySE(measurevar = "DURATION"
+            , groupvars = c("BEHAVIOR", "BAIT_PRESENCE")) %>%
+    ggplot(aes(x = BEHAVIOR
+               , y = DURATION
+               , color = BEHAVIOR
+               , shape = BAIT_PRESENCE))+
+  geom_point(position = position_dodge(width = 0.9)
+             , size = 3) +
+  geom_errorbar(aes(ymin=(DURATION-se)
+                    , ymax=(DURATION+se))
+                , width = 0.1
+                , position = position_dodge(width=0.9))+
+  theme_classic() +
+  ylab("Mean Bout Duration (s)") +
+  scale_colour_manual(values = cbPalette
+                      , guide="none")+
+  scale_x_discrete(labels = c("Foraging", "Alert", "Moving"))+
+  theme(axis.title.x = element_blank()
+        , legend.position = "bottom"
+        , legend.box="vertical"
+        , legend.margin=margin())
+
+BxBP.DOT
+```
+
+The presence of bait has the effect of decreasing the duration of 'head down' and 'head up' behavior, yet increased the duration of bouts of movement.
+
+#### Disturbance Frequency
+
+```{r Disturb}
+DF.DOT<-BOUT[which(BOUT$BEHAVIOR == "HD"),] %>%
+    ggplot(aes(x = DISTURBANCE_FREQUENCY
+               , y = DURATION
+               ))+
+  geom_point(size = 2, colour = 'red') +
+  theme_classic() +
+  labs(y="Mean Head Down Bout Duration (s)", x="Disturbances per Minute")+
+  scale_x_continuous(n.breaks=14)+
+  theme(legend.position = "bottom")
+  
+
+DF.DOT
+```
+
+Finally, it seems like as the frequency of disturbances increases, the duration of bouts decreases.
